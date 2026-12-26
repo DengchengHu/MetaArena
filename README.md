@@ -43,6 +43,70 @@ python -m metaarena
 
 主矿枯竭后可以用 `step("continuous", actions=...)` 启动持续调度，之后每步用 `step(actions=...)` 提交三个动作。省略 `actions` 时运行同一接口上的默认规则。每个动作在当前 tick 推进已有的寻路、装货和排队逻辑，装载后的交付或加工会持续到卸完。错误的角色动作、未交付就换任务会在状态更新前被拒绝。
 
+## 本机 CPU 训练
+
+IPPO 入口需要 NumPy、Gymnasium、PettingZoo 和 PyTorch。Windows 上的 Python 3.10 可以使用下面这组版本。运行游戏、规则对照和原有验收时仍可使用标准库环境。
+
+```powershell
+python -m pip install "numpy==2.2.6" "gymnasium==1.2.2" "pettingzoo==1.25.0"
+python -m pip install "torch==2.9.1+cpu" --index-url https://download.pytorch.org/whl/cpu
+```
+
+在仓库根目录用装好依赖的 Python 执行以下命令。第一条校验环境接口、规则回放和奖励记账，并用未训练模型采样。第二条才开始训练。
+
+```powershell
+python -m metaarena.train_ippo check
+python -m metaarena.train_ippo train --steps 20000 --seed 42 --output artifacts/ippo/first-run
+python -m metaarena.train_ippo evaluate artifacts/ippo/first-run/checkpoint.pt --split holdout --count 32 --report artifacts/ippo/first-run/evaluation.json
+```
+
+- 每次重置先用固定规则推进到矿点枯竭。此后三台机器人同步提交动作，倒计时归零结束订单。每新增一单位合金，三台车各得一分。
+- 默认从普通布局的种子 0–7 取关卡，并去掉相同配置。八个仿真实例在同一进程内采样。20,000 步是合计仿真 tick，一次 tick 包含三台车的动作。这个预算用于首轮冒烟验证。
+- 每个角色用自己的观测估计价值和选择动作。有载矿时，相应送货或加工动作保持锁定。只有一个合法选项的 tick 仍进入价值学习，策略损失只使用有选择的 tick。
+- 每次更新保存 `checkpoint.pt` 并追加 `metrics.jsonl`，其中含采样和网络更新耗时。`config.json` 记录训练设置和实际关卡。重跑请指定新的输出目录。
+- 评估在同一批未参与训练的配置上比较 IPPO、持续调度规则和随机合法派工，记录完单率、产量、恢复期产量与加工缺料时间。训练权重当前通过无界面评估入口加载。
+
+### 采矿死锁对照实验
+
+| `--experiment` | 训练角色 | 奖励 |
+| --- | --- | --- |
+| A | 三台车 | 合金增量 |
+| B | 采集车。运输与加工沿用固定规则。 | 合金增量 |
+| C | 采集车。运输与加工沿用固定规则。 | 合金增量加生产进度势函数 |
+| D | 三台车 | 合金增量加生产进度势函数 |
+
+四组使用相同的普通关卡池、PPO 设置和随机种子。C、D 使用 `r + gamma * Phi(next) - Phi(current)`。备用矿堆、采运车载矿、仓库库存、加工车载矿的单位势值依次为 0.02、0.04、0.06、0.08，真实终点的势值为 0。评估始终使用原始游戏的产出与完单条件。B、C 的存档也会记录固定规则队友，评估时自动复用。
+
+在服务器的 Bash 中先跑 A、B，再按结果决定是否运行 C、D：
+
+```bash
+for experiment in A B; do
+  for seed in 42 43 44; do
+    python -m metaarena.train_ippo train --experiment "$experiment" \
+      --steps 100000 --checkpoint-every 20000 --seed "$seed" \
+      --output "artifacts/ippo/experiment-${experiment}-seed-${seed}" || break 2
+  done
+done
+```
+
+`checkpoint.pt` 每个采样批次更新一次。定期对照用 `snapshots/step-*.pt`，含第 0 步、每 20,000 步和最后一步。以下命令在普通验证布局上评估 A 组的全部检查点：
+
+```bash
+run=artifacts/ippo/experiment-A-seed-42
+for checkpoint in "$run"/snapshots/step-*.pt; do
+  tag=$(basename "$checkpoint" .pt)
+  python -m metaarena.train_ippo evaluate "$checkpoint" \
+    --split play --start-seed 8 --count 32 \
+    --report "$run/validation-$tag.json" || break
+done
+```
+
+报告里 `ippo` 是贪心推理，`ippo_sample` 是按策略概率采样，两者都与 `rule` 和 `random` 对照。诊断包含空矿开采率、该状态下模型给开采的平均概率、备用矿入库率、以及有到货的关卡的平均首批到货延迟。空矿判断以采集车到达备用矿、空载且矿堆为零为准。没有出现这类局面时，开采率显示为 `null`。
+
+评估自动排除训练配置。在普通验证布局选出检查点后，再用保留布局复核。可以用 `--exclude-report artifacts/ippo/server-first/evaluation.json` 排除第一次诊断用过的配置，并用报告中的 `unique_conditions` 确认实际评价样本量。
+
+已复现的调度死锁、A/B 结果和新增内容的权重兼容性见 [IPPO 实验记录](docs/ippo-experiment-notes.md)。
+
 ## 随机订单
 
 - 在「关卡」页点「随机开局」，或输入种子后点「载入」。点「重开」可用当前配置从头再玩。
